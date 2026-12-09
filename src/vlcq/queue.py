@@ -1,13 +1,20 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from .database import Database
 from .identity import FileIdentity, file_identity
 from .models import QueueEntry
-from .paths import VIDEO_EXTENSIONS, deduplicate_natural, is_beneath, natural_key, validate_video
+from .paths import (
+    VIDEO_EXTENSIONS,
+    deduplicate_natural,
+    is_beneath,
+    natural_key,
+    root_for,
+    validate_video,
+)
 
 
 class ActivePlaybackError(RuntimeError):
@@ -28,6 +35,7 @@ class QueueService:
         self.database = database
         self.watched_percent = int(watched_percent)
         self.root = database.get_root()
+        self.roots: tuple[Path, ...] = self._available_roots()
         self._undo: QueueUndoSnapshot | None = None
         self._undo_expired = False
 
@@ -43,8 +51,36 @@ class QueueService:
         self._undo = snapshot
         self._undo_expired = False
 
-    def open(self, root: str | Path) -> Path:
-        self.root = self.database.set_root(root)
+    def _available_roots(self) -> tuple[Path, ...]:
+        """Primary root plus saved extra roots that still exist as folders.
+
+        An unavailable extra root (an unmounted volume, say) is skipped for
+        this session but stays saved, so it returns once it is back.
+        """
+        if self.root is None:
+            return ()
+        extras: list[Path] = []
+        for extra in self.database.get_extra_roots():
+            try:
+                canonical = extra.resolve(strict=True)
+            except (OSError, RuntimeError):
+                continue
+            if (
+                canonical.is_dir()
+                and canonical not in extras
+                and not is_beneath(canonical, self.root)
+                and not is_beneath(self.root, canonical)
+            ):
+                extras.append(canonical)
+        return (self.root, *extras)
+
+    def root_for(self, path: Path) -> Path | None:
+        """The library root containing ``path``, or None when it is outside."""
+        return root_for(path, self.roots)
+
+    def open(self, root: str | Path, extra_roots: Iterable[str | Path] | None = None) -> Path:
+        self.root = self.database.set_root(root, extra_roots)
+        self.roots = self._available_roots()
         # Repair legacy/current databases every time an active queue is opened;
         # this is identity-only normalization and never touches media files.
         self.database.normalize_active_queue()
@@ -60,7 +96,7 @@ class QueueService:
             # for recovery instead of being rewritten during a browse pass.
             try:
                 canonical = entry.path.expanduser().resolve(strict=False)
-                confined = self.root is not None and is_beneath(canonical, self.root)
+                confined = is_beneath(canonical, self.roots)
             except (OSError, RuntimeError):
                 confined = False
             if confined and not canonical.is_file() and entry.state != "missing":
@@ -71,7 +107,7 @@ class QueueService:
     def _validated(self, paths: Sequence[str | Path]) -> list[Path]:
         if self.root is None:
             raise ValueError("open a library root first")
-        valid = [validate_video(path, self.root) for path in paths]
+        valid = [validate_video(path, self.roots) for path in paths]
         return deduplicate_natural(valid)
 
     def add(self, paths: Sequence[str | Path]) -> list[QueueEntry]:
@@ -122,7 +158,7 @@ class QueueService:
             entry = entries[index]
             if entry.state == "completed":
                 continue
-            history = self.database.history_for(entry.path, root=self.root)
+            history = self.database.history_for(entry.path, root=self.roots)
             if history is not None and history.coverage_watched(self.watched_percent):
                 continue
             return index
@@ -153,8 +189,7 @@ class QueueService:
             try:
                 canonical = entry.path.expanduser().resolve(strict=False)
                 safe_file = (
-                    self.root is not None
-                    and is_beneath(canonical, self.root)
+                    is_beneath(canonical, self.roots)
                     and canonical.suffix.casefold() in VIDEO_EXTENSIONS
                     and canonical.is_file()
                 )
@@ -166,8 +201,7 @@ class QueueService:
             try:
                 confined = (
                     canonical is not None
-                    and self.root is not None
-                    and is_beneath(canonical, self.root)
+                    and is_beneath(canonical, self.roots)
                 )
             except (OSError, RuntimeError):
                 confined = False
@@ -280,7 +314,7 @@ class QueueService:
             if entry.state == "completed":
                 selected.append(entry)
                 continue
-            history = self.database.history_for(entry.path, root=self.root)
+            history = self.database.history_for(entry.path, root=self.roots)
             if history is not None and history.coverage_watched(self.watched_percent):
                 selected.append(entry)
         return selected
@@ -328,7 +362,7 @@ class QueueService:
                 if path_row is None:
                     raise RuntimeError("undo media record is missing")
                 path = Path(path_row[0]).resolve(strict=False)
-                if not is_beneath(path, self.root):
+                if not is_beneath(path, self.roots):
                     raise ValueError("undo refused a path outside the library root")
                 try:
                     stat = path.stat()

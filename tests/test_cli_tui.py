@@ -203,7 +203,7 @@ def test_explicit_cli_files_cannot_replace_saved_root(tmp_path: Path) -> None:
 
     inside = saved_root / "episode.mkv"
     inside.write_bytes(b"video")
-    root, selected = _resolve_paths([inside], saved_root)
+    root, _extra_roots, selected = _resolve_paths([inside], saved_root)
     assert root == saved_root.resolve()
     assert selected == [inside.resolve()]
 

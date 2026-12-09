@@ -296,7 +296,7 @@ class PlaybackController:
             start = next(index for index, entry in enumerate(entries) if entry.id == current.id)
         except StopIteration:
             return None
-        root = self.queue.root
+        root = self.queue.roots
         for entry in entries[start + 1 :]:
             try:
                 canonical = entry.path.expanduser().resolve(strict=False)
@@ -592,7 +592,7 @@ class PlaybackController:
     ) -> tuple[SubtitleChoice | None, SubtitleCandidate | None]:
         database = self.queue.database
         if database.remember_subtitles_by_show():
-            remembered = database.show_subtitle_preference(path, root=self.queue.root)
+            remembered = database.show_subtitle_preference(path, root=self.queue.roots)
             if remembered is not None:
                 if remembered.mode == "off":
                     return SubtitleChoice.off(), None
@@ -634,9 +634,15 @@ class PlaybackController:
     async def _offline_candidates_locked(self, target: SubtitleTarget) -> tuple[SubtitleCandidate, ...]:
         if self.subtitle_discovery is None:
             return ()
-        root = self.queue.root
-        if root is None:
+        if self.queue.root is None:
             raise VLCError("subtitle discovery requires an active library root")
+        try:
+            canonical_target = target.path.expanduser().resolve(strict=False)
+        except (OSError, RuntimeError) as exc:
+            raise VLCError("subtitle target is unavailable") from exc
+        root = self.queue.root_for(canonical_target)
+        if root is None:
+            raise VLCError("subtitle target is outside the active library root")
         try:
             candidates = await self.subtitle_discovery.discover(target.path, root)
         except SubtitleDiscoveryError as exc:
@@ -743,14 +749,14 @@ class PlaybackController:
                 raise VLCError("subtitle action expired after the library root changed")
             if target.media_identity is not None and target.media_identity != self._subtitle_file_identity(target.path):
                 raise VLCError("subtitle action expired because the media file changed")
-            root = self.queue.root
-            if root is None:
+            if self.queue.root is None:
                 raise VLCError("subtitle preference requires an active library root")
             try:
                 media = target.path.expanduser().resolve(strict=True)
             except (OSError, RuntimeError) as exc:
                 raise VLCError("subtitle target is unavailable") from exc
-            if not media.is_file() or not is_beneath(media, root):
+            root = self.queue.root_for(media)
+            if not media.is_file() or root is None:
                 raise VLCError("subtitle target is outside the active library root")
             if (
                 target.media_identity is not None
@@ -789,15 +795,15 @@ class PlaybackController:
     ) -> None:
         if candidate.source != "sidecar" or candidate.path is None:
             raise VLCError("subtitle sidecar identity is unavailable")
-        root = self.queue.root
-        if root is None:
+        if self.queue.root is None:
             raise VLCError("subtitle sidecar requires an active library root")
         try:
             sidecar = candidate.path.expanduser().resolve(strict=True)
             video = target.path.expanduser().resolve(strict=True)
         except (OSError, RuntimeError) as exc:
             raise VLCError("subtitle sidecar is no longer available") from exc
-        if not sidecar.is_file() or not is_beneath(sidecar, root):
+        root = self.queue.root_for(video)
+        if root is None or not sidecar.is_file() or not is_beneath(sidecar, root):
             raise VLCError("subtitle sidecar is outside the active library root")
         if (
             candidate.sidecar_identity is not None
@@ -984,7 +990,7 @@ class PlaybackController:
             if self.queue.database.remember_subtitles_by_show():
                 await self._run_database_operation(
                     lambda: self.queue.database.upsert_subtitle_preference(
-                        target.path, persist_choice.descriptor(), root=self.queue.root
+                        target.path, persist_choice.descriptor(), root=self.queue.roots
                     )
                 )
             return selected
@@ -994,7 +1000,7 @@ class PlaybackController:
     ) -> SubtitleChoice | None:
         database = self.queue.database
         if database.remember_subtitles_by_show():
-            remembered = database.show_subtitle_preference(path, root=self.queue.root)
+            remembered = database.show_subtitle_preference(path, root=self.queue.roots)
             if remembered is not None:
                 if remembered.mode == "off":
                     return SubtitleChoice.off()
@@ -1165,7 +1171,7 @@ class PlaybackController:
             canonical = entry.path.expanduser().resolve(strict=False)
         except (OSError, RuntimeError) as exc:
             raise VLCError("refusing unsafe queue media") from exc
-        if self.queue.root is None or not is_beneath(canonical, self.queue.root):
+        if not is_beneath(canonical, self.queue.roots):
             raise VLCError("refusing unsafe queue media")
         if not canonical.is_file():
             self.queue.database.set_state(entry.id, "missing")
@@ -1224,7 +1230,7 @@ class PlaybackController:
             canonical = entry.path.expanduser().resolve(strict=False)
         except (OSError, RuntimeError) as exc:
             raise VLCError("refusing unsafe queue media") from exc
-        if self.queue.root is None or not is_beneath(canonical, self.queue.root):
+        if not is_beneath(canonical, self.queue.roots):
             raise VLCError("refusing unsafe queue media")
         if not canonical.is_file():
             self.queue.database.set_state(entry.id, "missing")
@@ -1312,7 +1318,7 @@ class PlaybackController:
         if not 0 <= index < len(entries):
             raise IndexError("queue index out of range")
         return ResumeOffer(
-            self.queue.database.history_for(entries[index].path, root=self.queue.root),
+            self.queue.database.history_for(entries[index].path, root=self.queue.roots),
             self.watched_percent,
         )
 
@@ -1484,7 +1490,7 @@ class PlaybackController:
 
     async def _play_automatic_entry_locked(self, entry: QueueEntry) -> None:
         offer = ResumeOffer(
-            self.queue.database.history_for(entry.path, root=self.queue.root), self.watched_percent
+            self.queue.database.history_for(entry.path, root=self.queue.roots), self.watched_percent
         )
         index = next(i for i, candidate in enumerate(self.queue.entries()) if candidate.id == entry.id)
         await self._play_entry_locked(

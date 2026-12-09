@@ -22,6 +22,10 @@ Running `vlcq` without a subcommand SHALL reopen the last valid canonical librar
 - **WHEN** the user runs `vlcq play <directory>` or opens a directory in the TUI
 - **THEN** that directory becomes the browsable library root and no discovered video is implicitly queued or started
 
+#### Scenario: Open several directories as one library
+- **WHEN** the user runs `vlcq play <directory> <directory>…` with disjoint directories
+- **THEN** the first becomes the primary root that keys the queue, the rest are saved as extra roots and reopened by a later commandless run, Files shows each root as an expanded top-level folder, and every confinement check accepts a path beneath any root; nested roots are rejected and opening a single directory replaces the set
+
 #### Scenario: Select multiple videos
 - **WHEN** the user selects multiple supported videos
 - **THEN** `vlcq` processes each canonical file once in natural filename order so episode 9 precedes episode 10

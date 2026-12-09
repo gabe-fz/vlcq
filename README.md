@@ -29,6 +29,7 @@ first use). Other entry points are:
 
 ```sh
 vlcq play ~/Videos/Show
+vlcq play ~/plex-tv ~/plex-movies
 vlcq play ~/Videos/Show/e01.mkv ~/Videos/Show/e02.mkv
 vlcq add ~/Videos/Show/e03.mkv
 vlcq resume
@@ -39,6 +40,16 @@ vlcq progress --root ~/Videos --json
 
 Opening a folder establishes the library root but does not enqueue its contents.
 Explicit files must remain under the active canonical root.
+
+Several folders can be opened together as one library, for example TV and movies:
+`vlcq play ~/plex-tv ~/plex-movies`. The first folder is the primary root and keeps
+its queue and history; the others are remembered with it, so a later commandless
+`vlcq` reopens all of them. Files then shows each root as a top-level folder,
+expanded at start. Search, filters, Add, playback, and deletion of watched files
+cover every root, and confinement accepts a path under any of them. Roots may not
+contain one another. A saved extra root that is temporarily unavailable is skipped
+until it returns. Opening a single folder (CLI, Finder, or **Open**) replaces the
+whole set with that one folder.
 
 ## Two-pane workflow
 

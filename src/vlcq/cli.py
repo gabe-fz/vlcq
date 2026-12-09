@@ -15,7 +15,7 @@ from .database import Database, DatabaseMigrationError
 from .downloads import QBittorrentDownloads, downloads_enabled
 from .finder import resolve_handoff
 from .ipc import ControllerBusy, ControllerLock
-from .paths import PathError, canonical_root, common_root, validate_video
+from .paths import PathError, canonical_root, canonical_roots, common_root, validate_video
 from .queue import QueueService
 from .recovery import recover_history
 from .subtitles import SubtitleDiscovery
@@ -34,7 +34,15 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--database", type=Path, default=None, help=argparse.SUPPRESS)
     sub = result.add_subparsers(dest="command")
     for command in ("play", "add"):
-        item = sub.add_parser(command, help=f"{command} a folder or explicit videos")
+        item = sub.add_parser(
+            command,
+            help=f"{command} one or more library folders, or explicit videos",
+            description=(
+                "Several folders open together as one library (for example, TV and "
+                "movies); the first one names the queue. The library is remembered "
+                "for later commandless runs."
+            ) if command == "play" else None,
+        )
         item.add_argument("paths", nargs="+", type=Path)
         item.add_argument(
             "--no-vlc", action="store_true", help="do not launch VLC (testing/offline browsing)"
@@ -70,21 +78,42 @@ def parser() -> argparse.ArgumentParser:
 
 
 def _resolve_paths(
-    values: list[Path], existing_root: Path | None = None
-) -> tuple[Path, list[Path]]:
-    """Resolve command operands without allowing files to escape an open root.
+    values: list[Path],
+    existing_root: Path | None = None,
+    existing_extra_roots: Sequence[Path] = (),
+) -> tuple[Path, tuple[Path, ...] | None, list[Path]]:
+    """Resolve command operands without allowing files to escape an open library.
 
-    A directory operand is an intentional root change. Explicit files are
-    different: once a library root exists they must be validated beneath that
-    root, rather than allowing their nearest common parent to silently replace
-    the active queue.
+    Directory operands are an intentional library change: one or more
+    folders become the library's roots, the first being the primary one.
+    Explicit files are different: once a library exists they must be
+    validated beneath one of its roots, rather than allowing their nearest
+    common parent to silently replace the active queue.
+
+    Returns the primary root, the extra roots to save (``None`` keeps the
+    saved ones) and the validated explicit files.
     """
-    if len(values) == 1 and values[0].is_dir():
-        return canonical_root(values[0]), []
+    if values and all(value.is_dir() for value in values):
+        roots = canonical_roots(values)
+        return roots[0], roots[1:], []
     if any(value.is_dir() for value in values):
-        raise PathError("open a folder separately from explicit video files")
-    root = canonical_root(existing_root) if existing_root is not None else common_root(values)
-    return root, [validate_video(value, root) for value in values]
+        raise PathError("open folders separately from explicit video files")
+    if existing_root is not None:
+        roots = (canonical_root(existing_root), *existing_extra_roots)
+        return roots[0], None, [validate_video(value, roots) for value in values]
+    root = common_root(values)
+    return root, (), [validate_video(value, root) for value in values]
+
+
+def _available_extra_roots(database: Database, root: Path) -> tuple[Path, ...]:
+    """Saved extra roots that still exist and do not overlap the primary root."""
+    result: list[Path] = []
+    for extra in database.get_extra_roots():
+        try:
+            result.append(canonical_roots([root, *result, extra])[-1])
+        except PathError:
+            continue
+    return tuple(result)
 
 
 def _choose_root() -> Path | None:
@@ -184,10 +213,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             database = Database(db_path)
             try:
                 root: Path
+                extra_roots: tuple[Path, ...] | None = None
                 selected: list[Path]
                 saved_root = database.get_root()
                 active_saved_root = (
                     saved_root.resolve() if saved_root is not None and saved_root.is_dir() else None
+                )
+                saved_extra_roots = (
+                    _available_extra_roots(database, active_saved_root)
+                    if active_saved_root is not None
+                    else ()
                 )
                 if args.command is None:
                     if active_saved_root is not None:
@@ -212,11 +247,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                     # selection cannot replace the active root.
                     if selected and active_saved_root is not None:
                         root = active_saved_root
-                        selected = [validate_video(path, root) for path in selected]
+                        selected = [
+                            validate_video(path, (root, *saved_extra_roots)) for path in selected
+                        ]
+                    elif not selected:
+                        extra_roots = ()
                 else:
-                    root, selected = _resolve_paths(args.paths, active_saved_root)
+                    root, extra_roots, selected = _resolve_paths(
+                        args.paths, active_saved_root, saved_extra_roots
+                    )
                 queue = QueueService(database, watched_percent)
-                queue.open(root)
+                queue.open(root, extra_roots)
                 if selected:
                     queue.add(selected)
                 app_kwargs: dict[str, object] = {

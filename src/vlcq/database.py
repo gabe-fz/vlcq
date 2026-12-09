@@ -4,7 +4,7 @@ import json
 import os
 import re
 import sqlite3
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from datetime import UTC, datetime
 from functools import wraps
 from pathlib import Path
@@ -13,7 +13,7 @@ from typing import Any
 
 from .identity import FileIdentity, file_identity
 from .models import HistoryProjection, QueueEntry
-from .paths import canonical_root, is_beneath
+from .paths import canonical_root, canonical_roots, is_beneath, root_for
 from .progress import (
     clipped_coverage_ms,
     coverage_is_watched,
@@ -398,10 +398,23 @@ class Database:
     def active_queue_id(self) -> int:
         return self._active_queue_id()
 
-    def set_root(self, root: str | Path) -> Path:
+    def set_root(
+        self, root: str | Path, extra_roots: Iterable[str | Path] | None = None
+    ) -> Path:
+        """Activate the queue for ``root``, optionally with additional roots.
+
+        ``extra_roots=None`` keeps the extra roots already saved for an
+        unchanged primary root (and none for a new one); an explicit sequence,
+        even an empty one, replaces them.
+        """
         value = canonical_root(root)
+        extras = (
+            None if extra_roots is None else canonical_roots([value, *extra_roots])[1:]
+        )
         current = self.get_root()
         if current == value:
+            if extras is not None:
+                self._store_extra_roots(self._active_queue_id(), extras)
             return value
         now = datetime.now(UTC).isoformat()
         cursor = self.connection.execute(
@@ -415,6 +428,7 @@ class Database:
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (str(cursor.lastrowid),),
         )
+        self._store_extra_roots(cursor.lastrowid, extras or ())
         self.set_current(None)
         self.set_selected(None)
         return value
@@ -425,6 +439,47 @@ class Database:
             "AND q.id=CAST(s.value AS INTEGER)"
         ).fetchone()
         return Path(row[0]) if row else None
+
+    @staticmethod
+    def _extra_roots_key(queue_id: int) -> str:
+        return f"extra_roots:{int(queue_id)}"
+
+    def _store_extra_roots(self, queue_id: int, extras: Iterable[Path]) -> None:
+        key = self._extra_roots_key(queue_id)
+        values = [str(path) for path in extras]
+        if not values:
+            self.connection.execute("DELETE FROM settings WHERE key=?", (key,))
+            return
+        self.connection.execute(
+            "INSERT INTO settings(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, json.dumps(values)),
+        )
+
+    def get_extra_roots(self) -> tuple[Path, ...]:
+        """Saved additional roots of the active queue, as stored (may be missing)."""
+        row = self.connection.execute(
+            "SELECT value FROM settings WHERE key='active_queue'"
+        ).fetchone()
+        if row is None:
+            return ()
+        stored = self.connection.execute(
+            "SELECT value FROM settings WHERE key=?", (self._extra_roots_key(int(row[0])),)
+        ).fetchone()
+        if stored is None:
+            return ()
+        try:
+            values = json.loads(str(stored[0]))
+        except json.JSONDecodeError:
+            return ()
+        if not isinstance(values, list):
+            return ()
+        return tuple(Path(value) for value in values if isinstance(value, str) and value)
+
+    def get_roots(self) -> tuple[Path, ...]:
+        """Primary root first, then saved extra roots; empty before any open."""
+        root = self.get_root()
+        return () if root is None else (root, *self.get_extra_roots())
 
     def get_setting_bool(self, key: str, default: bool) -> bool:
         if key not in {SUBTITLE_REMEMBER_SETTING, SUBTITLE_ENGLISH_SETTING}:
@@ -483,17 +538,33 @@ class Database:
             self.last_preference_error = "ignored malformed subtitle preference"
             return None
 
-    def show_subtitle_preference(self, path: Path, root: Path | str | None = None) -> SubtitleDescriptor | None:
-        active_root = Path(root) if root is not None else self.get_root()
+    def _subtitle_scope_root(
+        self, path: Path, root: Path | str | Sequence[Path] | None
+    ) -> Path | None:
+        """The root that scopes ``path``'s show key: the one containing it."""
+        if root is None:
+            return self.get_root()
+        if isinstance(root, (str, Path)):
+            return Path(root)
+        try:
+            canonical = path.expanduser().resolve(strict=False)
+        except (OSError, RuntimeError):
+            return None
+        return root_for(canonical, tuple(Path(item).expanduser().resolve(strict=False) for item in root))
+
+    def show_subtitle_preference(
+        self, path: Path, root: Path | str | Sequence[Path] | None = None
+    ) -> SubtitleDescriptor | None:
+        active_root = self._subtitle_scope_root(path, root)
         if active_root is None:
             return None
         key = scoped_show_key(path, active_root)
         return self.get_subtitle_preference(key) if key is not None else None
 
     def upsert_subtitle_preference(
-        self, path: Path, descriptor: SubtitleDescriptor, root: Path | str | None = None
+        self, path: Path, descriptor: SubtitleDescriptor, root: Path | str | Sequence[Path] | None = None
     ) -> bool:
-        active_root = Path(root) if root is not None else self.get_root()
+        active_root = self._subtitle_scope_root(path, root)
         if active_root is None or not isinstance(descriptor, SubtitleDescriptor):
             return False
         key = scoped_show_key(path, active_root)
@@ -1439,7 +1510,9 @@ class Database:
             ),
         )
 
-    def history_for(self, path: Path, root: str | Path | None = None) -> HistoryProjection | None:
+    def history_for(
+        self, path: Path, root: str | Path | Sequence[Path] | None = None
+    ) -> HistoryProjection | None:
         """Return history only for the file's current fingerprint.
 
         This method intentionally never calls ``ensure_media``.  Browsing a
@@ -1467,10 +1540,16 @@ class Database:
         return result
 
     def history_for_paths(
-        self, paths: Iterable[Path], *, root: str | Path | None = None
+        self, paths: Iterable[Path], *, root: str | Path | Sequence[Path] | None = None
     ) -> dict[Path, HistoryProjection]:
         """Bulk, read-only history lookup keyed by canonical current paths."""
-        base = canonical_root(root) if root is not None else None
+        base: Path | tuple[Path, ...] | None
+        if root is None:
+            base = None
+        elif isinstance(root, (str, Path)):
+            base = canonical_root(root)
+        else:
+            base = canonical_roots(root)
         identities: list[tuple[Path, FileIdentity]] = []
         for raw_path in paths:
             path = Path(raw_path).expanduser().resolve(strict=False)
@@ -1486,7 +1565,7 @@ class Database:
 
     # Descriptive alias used by rendering code and external integrations.
     def history_projection(
-        self, paths: Iterable[Path], *, root: str | Path | None = None
+        self, paths: Iterable[Path], *, root: str | Path | Sequence[Path] | None = None
     ) -> dict[Path, HistoryProjection]:
         return self.history_for_paths(paths, root=root)
 

@@ -3,8 +3,8 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import threading
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from stat import S_ISREG
 from typing import Any, ClassVar, Literal
@@ -24,8 +24,8 @@ from .controller import PlaybackController, ResumeChoiceRequired, ResumeOffer
 from .database import Database
 from .downloads import DownloadSnapshot, DownloadStatus, QBittorrentDownloads, aggregate, format_eta
 from .identity import FileIdentity, file_identity
-from .models import BrowserEntry, HistoryProjection, QueueEntry
-from .paths import VIDEO_EXTENSIONS, PathError, is_beneath, list_folder, natural_key
+from .models import BrowserEntry, HistoryProjection, QueueEntry, TreeEntry
+from .paths import VIDEO_EXTENSIONS, PathError, is_beneath, list_folder, natural_key, root_for
 from .queue import QueueService
 from .subtitles import (
     SubtitleChoice,
@@ -68,7 +68,7 @@ _TRANSPORT_ERRORS: tuple[type[BaseException], ...] = (
 
 
 def _file_identities(
-    paths: list[Path], root: Path
+    paths: list[Path], root: Path | Sequence[Path]
 ) -> list[tuple[Path, FileIdentity | None]]:
     """Canonicalize and validate a batch of paths in one worker-thread hop."""
     results: list[tuple[Path, FileIdentity | None]] = []
@@ -94,7 +94,7 @@ _QUEUE_ONLY_ACTIONS = frozenset({"move-up", "move-down", "remove-queue", "detail
 
 
 def _file_identity(
-    raw_path: Path, root: Path
+    raw_path: Path, root: Path | Sequence[Path]
 ) -> tuple[Path, FileIdentity] | None:
     """Resolve and stat one browser path away from the Textual event loop."""
     try:
@@ -726,7 +726,7 @@ class ConfirmDeleteWatched(ModalScreen[bool]):
                 for path in self.paths:
                     app = self.app
                     assert isinstance(app, VLCQApp)
-                    history = app.database.history_for(path, root=app.root)
+                    history = app.database.history_for(path, root=app.roots)
                     with Vertical():
                         with Horizontal(classes="delete-preview-row"):
                             yield Label(render_filename(path.name), classes="row-label", markup=False)
@@ -977,6 +977,7 @@ class VLCQApp(App[None], inherit_bindings=False):
         *,
         root: Path,
         database: Database,
+        extra_roots: Sequence[Path] | None = None,
         no_vlc: bool = False,
         autoplay: bool = False,
         watched_percent: int | None = None,
@@ -992,7 +993,10 @@ class VLCQApp(App[None], inherit_bindings=False):
         self.watched_percent = resolve_watched_percent(watched_percent)
         self.database = database
         self.queue = QueueService(database, self.watched_percent)
-        self.root = self.queue.open(root)
+        self.root = self.queue.open(root, extra_roots)
+        # Every library root, primary first.  With more than one, each root is
+        # shown as a top-level folder in Files.
+        self.roots: tuple[Path, ...] = self.queue.roots
         # Keep the one-shot repair signal so initial rendering does not turn
         # an invalid persisted identity into a new, unrelated highlight.
         self._queue_selection_invalidated = self.database.consume_selected_identity_invalidated()
@@ -1003,7 +1007,8 @@ class VLCQApp(App[None], inherit_bindings=False):
         self._browser_source_entries: list[BrowserEntry] = []
         self._tree_children: dict[Path, list[BrowserEntry]] = {}
         self._tree_loaded: set[Path] = set()
-        self.expanded_paths: set[Path] = set()
+        # A multi-root library starts with each root's folder row expanded.
+        self.expanded_paths: set[Path] = set(self.roots) if len(self.roots) > 1 else set()
         self._tree_tasks: dict[Path, asyncio.Task[None]] = {}
         self._tree_generation = 0
         self._search_generation = 0
@@ -1061,7 +1066,7 @@ class VLCQApp(App[None], inherit_bindings=False):
                 with Horizontal(id="files-header", classes="section-header"):
                     yield CompactButton("▾", id="files-toggle", tooltip="Collapse Files")
                     yield Static("Files", classes="section-name")
-                    yield Static(self.root.name, id="files-title", classes="section-title")
+                    yield Static(self._library_name(), id="files-title", classes="section-title")
                     yield CompactButton("Open", id="files-open", variant="primary", tooltip="Open or change library root")
                     yield CompactButton("Search", id="files-search", variant="success", tooltip="Search and filter files")
                     yield CompactButton("Refresh", id="files-refresh", tooltip="Refresh files from disk")
@@ -1394,7 +1399,7 @@ class VLCQApp(App[None], inherit_bindings=False):
         # Keep the browsing focus in the tree rather than spending scarce
         # header width repeating it. The root and selection/filter metadata
         # follow the Files controls, where they can yield space first.
-        title = f"{self.root.name}{selection}"
+        title = f"{self._library_name()}{selection}"
         queue_count = len(queue_entries)
         queue_title = f"{queue_count} entr{'y' if queue_count == 1 else 'ies'}"
         try:
@@ -1429,7 +1434,7 @@ class VLCQApp(App[None], inherit_bindings=False):
             for entry in entries
         )
         files_add.disabled = not bool(self._paths_for_add())
-        files_up.disabled = self.browser_path == self.root
+        files_up.disabled = self.browser_path in self.roots
         files_clear_selection.disabled = not self.selected_paths
         selected_index = self._queue_index(entries)
         queue_remove.disabled = selected_index is None
@@ -1515,13 +1520,14 @@ class VLCQApp(App[None], inherit_bindings=False):
         if not unique:
             return {}, False
         root = self.root
+        roots = self.roots
         self._sync_history_changes()
         # Canonicalization and stat both touch the filesystem, so they run off
         # the event loop in batches rather than one thread hop per file.
         identities: list[tuple[Path, FileIdentity | None]] = []
         for start in range(0, len(unique), 200):
             identities.extend(
-                await asyncio.to_thread(_file_identities, unique[start : start + 200], root)
+                await asyncio.to_thread(_file_identities, unique[start : start + 200], roots)
             )
         normalized = list(dict.fromkeys(path for path, _identity in identities))
         previous = {path: self.history.get(path) for path in normalized}
@@ -1550,7 +1556,7 @@ class VLCQApp(App[None], inherit_bindings=False):
                 if projection is not None:
                     result[path] = projection
             await asyncio.sleep(0)
-        if root != self.root:
+        if root != self.root or roots != self.roots:
             return result, False
         for path in normalized:
             self.history.pop(path, None)
@@ -1764,7 +1770,7 @@ class VLCQApp(App[None], inherit_bindings=False):
             text.append(self._subtitle_choice_name(planned))
             return text
         if self.database.remember_subtitles_by_show():
-            descriptor = self.database.show_subtitle_preference(canonical, root=self.root)
+            descriptor = self.database.show_subtitle_preference(canonical, root=self.roots)
             if descriptor is not None:
                 text.append("Off" if descriptor.mode == "off" else "Resolving…")
                 return text
@@ -1807,19 +1813,20 @@ class VLCQApp(App[None], inherit_bindings=False):
 
     async def _inspect_subtitle_summary(self, path: Path, root_generation: int) -> None:
         canonical = path.expanduser().resolve(strict=False)
-        before = await asyncio.to_thread(_file_identity, canonical, self.root)
-        if before is None:
+        before = await asyncio.to_thread(_file_identity, canonical, self.roots)
+        subtitle_root = root_for(canonical, self.roots)
+        if before is None or subtitle_root is None:
             self._subtitle_summary_failures.add(canonical)
             self._refresh_subtitle_rows(canonical)
             return
         try:
-            candidates = await self.subtitle_discovery.discover(canonical, self.root)
+            candidates = await self.subtitle_discovery.discover(canonical, subtitle_root)
         except (OSError, RuntimeError, ValueError):
             if root_generation == self._root_generation:
                 self._subtitle_summary_failures.add(canonical)
                 self._refresh_subtitle_rows(canonical)
             return
-        after = await asyncio.to_thread(_file_identity, canonical, self.root)
+        after = await asyncio.to_thread(_file_identity, canonical, self.roots)
         if (
             root_generation != self._root_generation
             or after is None
@@ -1830,7 +1837,7 @@ class VLCQApp(App[None], inherit_bindings=False):
         planned_candidate = None
         remembered_applies = False
         if self.database.remember_subtitles_by_show():
-            remembered = self.database.show_subtitle_preference(canonical, root=self.root)
+            remembered = self.database.show_subtitle_preference(canonical, root=self.roots)
             if remembered is not None:
                 remembered_applies = True
                 if remembered.mode == "off":
@@ -1980,11 +1987,35 @@ class VLCQApp(App[None], inherit_bindings=False):
             force=False,
         )
 
+    def _library_name(self) -> str:
+        return " + ".join(root.name for root in self.roots) or self.root.name
+
+    @property
+    def _multi_root(self) -> bool:
+        return len(self.roots) > 1
+
+    def _root_entries(self) -> list[BrowserEntry]:
+        """Top-level folder rows standing for each root of a multi-root library."""
+        return [
+            BrowserEntry(
+                root,
+                root.name,
+                True,
+                False,
+                depth=0,
+                parent=None,
+                expanded=root in self.expanded_paths,
+                loading=root in self._tree_tasks,
+            )
+            for root in self.roots
+        ]
+
     def _entry_depth(self, path: Path) -> int:
-        try:
-            return len(path.relative_to(self.root).parts) - 1
-        except ValueError:
+        root = root_for(path, self.roots)
+        if root is None:
             return 0
+        # In a multi-root library the roots themselves are depth-0 rows.
+        return len(path.relative_to(root).parts) - (0 if self._multi_root else 1)
 
     def _ordered_children(self, folder: Path) -> list[BrowserEntry]:
         entries = list(self._tree_children.get(folder, ()))
@@ -2011,7 +2042,13 @@ class VLCQApp(App[None], inherit_bindings=False):
                 if entry.is_dir and entry.path in self.expanded_paths and entry.path in self._tree_loaded:
                     flatten(entry.path)
 
-        flatten(self.root)
+        if not self._multi_root:
+            flatten(self.root)
+            return result
+        for entry in self._root_entries():
+            result.append(entry)
+            if entry.path in self.expanded_paths and entry.path in self._tree_loaded:
+                flatten(entry.path)
         return result
 
     def _filtered_browser_entries(self) -> list[BrowserEntry]:
@@ -2217,14 +2254,17 @@ class VLCQApp(App[None], inherit_bindings=False):
 
     async def _load_tree_branch(self, folder: Path, generation: int) -> None:
         try:
-            entries = await asyncio.to_thread(list_folder, folder, self.root)
+            folder_root = root_for(folder, self.roots)
+            if folder_root is None:
+                raise PathError("folder is outside the library root")
+            entries = await asyncio.to_thread(list_folder, folder, folder_root)
         except (OSError, PathError) as exc:
-            if generation == self._tree_generation and folder == self.root:
+            if generation == self._tree_generation and folder in self.roots:
                 self.update_status(f"Browse failed: {exc}")
             return
         if generation != self._tree_generation:
             return
-        if folder != self.root and folder not in self.expanded_paths:
+        if folder not in self.roots and folder not in self.expanded_paths:
             return
         entries = [
             BrowserEntry(
@@ -2283,11 +2323,20 @@ class VLCQApp(App[None], inherit_bindings=False):
         from .paths import discover_tree
 
         try:
-            discovered = await asyncio.to_thread(
-                discover_tree,
-                self.root,
-                cancel=cancel_event.is_set,
-            )
+            discovered: list[TreeEntry] = []
+            for library_root in self.roots:
+                found = await asyncio.to_thread(
+                    discover_tree,
+                    library_root,
+                    cancel=cancel_event.is_set,
+                )
+                if self._multi_root:
+                    # Nest each root's results under its own top-level row.
+                    discovered.append(
+                        TreeEntry(library_root, library_root.name, True, False, depth=0, parent=None)
+                    )
+                    found = [replace(item, depth=item.depth + 1) for item in found]
+                discovered.extend(found)
             if generation is not None and generation != self._tree_generation:
                 return
             if search_generation != self._search_generation:
@@ -2340,6 +2389,8 @@ class VLCQApp(App[None], inherit_bindings=False):
         for folder in sorted(self.expanded_paths, key=lambda path: len(path.parts)):
             if generation != self._tree_generation:
                 return
+            if folder in self.roots:
+                continue  # refresh_browser has just reloaded every root
             await self._load_tree_branch(folder, generation)
         self.call_after_refresh(self._schedule_visible_subtitle_inspections)
         self.update_status("Files refreshed")
@@ -2355,11 +2406,14 @@ class VLCQApp(App[None], inherit_bindings=False):
             self.search_query = self.search_query.casefold()
         except AttributeError:
             self.search_query = ""
-        if self.root not in self._tree_loaded:
-            self._start_tree_branch_load(self.root)
-            task = self._tree_tasks.get(self.root)
-            if task is not None:
-                await task
+        pending_roots = [root for root in self.roots if root not in self._tree_loaded]
+        if pending_roots:
+            for root in pending_roots:
+                self._start_tree_branch_load(root)
+            for root in pending_roots:
+                task = self._tree_tasks.get(root)
+                if task is not None:
+                    await task
         else:
             self._render_browser_rows()
         if self.search_query or self.history_filter != "all":
@@ -2635,7 +2689,7 @@ class VLCQApp(App[None], inherit_bindings=False):
         return True
 
     def _resume_offer_for_path(self, path: Path) -> ResumeOffer:
-        return ResumeOffer(self.database.history_for(path, root=self.root), self.watched_percent)
+        return ResumeOffer(self.database.history_for(path, root=self.roots), self.watched_percent)
 
     @staticmethod
     def _offer_requires_choice(offer: ResumeOffer) -> bool:
@@ -2651,7 +2705,7 @@ class VLCQApp(App[None], inherit_bindings=False):
         current = self.queue.current()
         if current is not None and current.id == entry.id and current.state in {"playing", "paused"}:
             if choice == "start_over":
-                history = self.queue.database.history_for(entry.path, root=self.root)
+                history = self.queue.database.history_for(entry.path, root=self.roots)
                 await self._run_database_operation(
                     lambda: self.queue.update_progress(
                         entry.path,
@@ -2668,7 +2722,7 @@ class VLCQApp(App[None], inherit_bindings=False):
                 )
             return True
         offer = ResumeOffer(
-            self.queue.database.history_for(entry.path, root=self.root), self.watched_percent
+            self.queue.database.history_for(entry.path, root=self.roots), self.watched_percent
         )
         if offer.completed:
             await self._run_database_operation(lambda: self.queue.play_now(index))
@@ -2794,7 +2848,7 @@ class VLCQApp(App[None], inherit_bindings=False):
         except (OSError, RuntimeError):
             self.update_status("Folder is no longer available inside the library root")
             return
-        if not is_beneath(canonical, self.root) or not canonical.is_dir():
+        if not is_beneath(canonical, self.roots) or not canonical.is_dir():
             self.update_status("Folder is no longer available inside the library root")
             return
         self.browser_path = canonical
@@ -2846,7 +2900,7 @@ class VLCQApp(App[None], inherit_bindings=False):
         if not self._browser_has_focus():
             self.update_status("Parent navigation is available in the Files section")
             return
-        if self.browser_path != self.root:
+        if self.browser_path not in self.roots:
             current = self.browser_path
             self.expanded_paths.discard(current)
             self._cancel_tree_task(current)
@@ -2855,7 +2909,7 @@ class VLCQApp(App[None], inherit_bindings=False):
         else:
             self.update_status("At root")
             return
-        self.update_status("At root" if self.browser_path == self.root else "Browsing")
+        self.update_status("At root" if self.browser_path in self.roots else "Browsing")
 
     def _toggle_browser_selection(self, path: Path) -> None:
         """Toggle one visible video and make it the next mouse-range anchor."""
@@ -3025,10 +3079,11 @@ class VLCQApp(App[None], inherit_bindings=False):
 
     async def _change_root(self, value: str) -> None:
         try:
-            self.root = await self._run_database_operation(lambda: self.queue.open(value))
+            self.root = await self._run_database_operation(lambda: self.queue.open(value, ()))
         except (OSError, PathError) as exc:
             self.update_status(str(exc))
             return
+        self.roots = self.queue.roots
         await self._notify_queue_mutation()
         self._cancel_subtitle_loading()
         self.browser_path = self.root
@@ -3042,6 +3097,8 @@ class VLCQApp(App[None], inherit_bindings=False):
         self._subtitle_summary_tasks.clear()
         self._tree_generation += 1
         self.expanded_paths.clear()
+        if self._multi_root:
+            self.expanded_paths.update(self.roots)
         self._tree_children.clear()
         self._tree_loaded.clear()
         self._browser_rows_by_path.clear()
@@ -3378,7 +3435,7 @@ class VLCQApp(App[None], inherit_bindings=False):
             return False
         return (
             canonical.is_file()
-            and is_beneath(canonical, self.root)
+            and is_beneath(canonical, self.roots)
             and canonical.suffix.casefold() in VIDEO_EXTENSIONS
         )
 
@@ -3496,7 +3553,7 @@ class VLCQApp(App[None], inherit_bindings=False):
         if entry is None:
             return []
         offer = ResumeOffer(
-            self.database.history_for(entry.path, root=self.root), self.watched_percent
+            self.database.history_for(entry.path, root=self.roots), self.watched_percent
         )
         return [
             ContextAction("play-now-queue", f"Play now · {entry.path.name}", target),
@@ -3582,7 +3639,7 @@ class VLCQApp(App[None], inherit_bindings=False):
         except RuntimeError:
             self.update_status("Action target is no longer valid")
             return False
-        if not is_beneath(path, self.root):
+        if not is_beneath(path, self.roots):
             self.update_status("Action refused a path outside the library root")
             return False
         if not path.exists():
@@ -3607,7 +3664,7 @@ class VLCQApp(App[None], inherit_bindings=False):
             self.update_status("Queue action expired because that entry was removed")
             return None
         try:
-            outside = not is_beneath(entry.path.resolve(strict=False), self.root)
+            outside = not is_beneath(entry.path.resolve(strict=False), self.roots)
         except (OSError, RuntimeError):
             outside = True
         if outside:
@@ -3986,13 +4043,16 @@ class VLCQApp(App[None], inherit_bindings=False):
         self.push_screen(QuitPrompt(), chosen)
 
     def action_delete_watched(self) -> None:
-        root = self.root
+        root = self.roots
         generation = self._root_generation
         current = self.queue.current()
         excluded = current.path.resolve() if current else None
         targets: dict[Path, FileIdentity] = {}
         try:
-            for candidate in sorted(root.rglob("*")):
+            candidates = sorted(
+                candidate for library_root in root for candidate in library_root.rglob("*")
+            )
+            for candidate in candidates:
                 if candidate.is_symlink() or candidate.suffix.lower() not in VIDEO_EXTENSIONS:
                     continue
                 identified = _file_identity(candidate, root)

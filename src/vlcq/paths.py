@@ -60,7 +60,31 @@ def canonical_root(path: str | Path) -> Path:
     return result
 
 
-def is_beneath(path: Path, root: Path) -> bool:
+def canonical_roots(roots: Sequence[str | Path]) -> tuple[Path, ...]:
+    """Canonicalize a library made of one or more disjoint root folders.
+
+    The first root is the primary one (it names the queue); order is kept and
+    duplicates are dropped.  Nested roots are refused because the same file
+    would then appear, and be confined, under two different trees.
+    """
+    result: list[Path] = []
+    for value in roots:
+        root = canonical_root(value)
+        if root not in result:
+            result.append(root)
+    if not result:
+        raise PathError("at least one library root is required")
+    for index, root in enumerate(result):
+        for other in result[index + 1 :]:
+            if is_beneath(root, other) or is_beneath(other, root):
+                raise PathError("library roots must not contain one another")
+    return tuple(result)
+
+
+def is_beneath(path: Path, root: Path | Sequence[Path]) -> bool:
+    """Whether ``path`` is ``root`` or inside it (or inside any of several roots)."""
+    if not isinstance(root, Path):
+        return any(is_beneath(path, item) for item in root)
     try:
         path.relative_to(root)
         return True
@@ -68,8 +92,16 @@ def is_beneath(path: Path, root: Path) -> bool:
         return False
 
 
-def validate_video(path: str | Path, root: str | Path) -> Path:
-    base = canonical_root(root)
+def root_for(path: Path, roots: Path | Sequence[Path]) -> Path | None:
+    """Return the library root that contains ``path``, if any."""
+    candidates = (roots,) if isinstance(roots, Path) else tuple(roots)
+    return next((root for root in candidates if is_beneath(path, root)), None)
+
+
+def validate_video(path: str | Path, root: str | Path | Sequence[Path]) -> Path:
+    base: Path | tuple[Path, ...] = (
+        canonical_root(root) if isinstance(root, (str, Path)) else canonical_roots(root)
+    )
     raw = Path(path).expanduser()
     try:
         result = raw.resolve(strict=True)
